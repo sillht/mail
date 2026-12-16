@@ -88,6 +88,8 @@ fn account_entry(config: &crate::models::AccountConfig, body: Value) -> Entry {
 /// battery and storage choices stay per device, as do AI and OAuth app
 /// settings, which go with secrets kept on each device, accessibility and
 /// update choices, and spelling, whose dictionaries differ between devices.
+/// Keyboard shortcuts sync, but each device uses only the keys set on its own
+/// operating system, as keyboards differ between them.
 pub(crate) const SYNCED_PREFERENCES: &[&str] = &[
     "theme",
     "messageAppearance",
@@ -131,6 +133,7 @@ pub(crate) const SYNCED_PREFERENCES: &[&str] = &[
     "suggestLearnedContacts",
     "showAccountBadges",
     "syncSignIns",
+    "keyboardShortcuts",
 ];
 
 /// Settings that become records besides the synced preferences: signatures,
@@ -3229,6 +3232,51 @@ mod tests {
                 "{key} is not a settings field"
             );
         }
+    }
+
+    /// Keys changed on another device arrive with their operating system,
+    /// and every system's keys stay in the settings.
+    #[test]
+    fn keyboard_shortcuts_arrive_from_other_devices() {
+        let conn = testutil::conn();
+        let value = json!({"linux": {"archive": [["e"]]}, "windows": {"spam": []}});
+        let applied = apply_incoming(
+            &conn,
+            [7u8; 16],
+            Incoming {
+                previous: None,
+                next: Some(entry(
+                    PREF,
+                    json!({"key": "keyboardShortcuts", "value": value}),
+                )),
+            },
+        );
+        assert!(applied.settings_changed);
+        let shortcuts = repo::settings::get(&conn).unwrap().keyboard_shortcuts;
+        assert_eq!(shortcuts["linux"]["archive"], vec![vec!["e".to_owned()]]);
+        assert!(shortcuts["windows"]["spam"].is_empty());
+    }
+
+    /// Two devices that change keys at once, on different systems or for
+    /// different actions, keep both changes: the value merges by system and
+    /// then by action.
+    #[test]
+    fn keyboard_shortcuts_merge_by_system_and_action() {
+        let body = |value: Value| json!({"key": "keyboardShortcuts", "value": value});
+        let base = body(json!({"linux": {"archive": [["e"]]}}));
+        let local = body(json!({"linux": {"archive": [["e"]], "spam": []}}));
+        let remote = body(json!({
+            "linux": {"archive": [["e"]], "reply": [["Control", "Shift", "y"]]},
+            "macos": {"reply": [["Control", "y"]]},
+        }));
+        let merged = super::super::merge::merge(Some(&base), &local, &remote, true);
+        assert_eq!(
+            merged["value"],
+            json!({
+                "linux": {"archive": [["e"]], "reply": [["Control", "Shift", "y"]], "spam": []},
+                "macos": {"reply": [["Control", "y"]]},
+            })
+        );
     }
 
     /// Apply `incoming` as a run would, with nothing edited here meanwhile.
