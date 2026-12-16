@@ -584,51 +584,46 @@ impl Command {
     }
 }
 
-/// Map a key press to a tab command. `primary` is Command on macOS and
-/// Control elsewhere; Control+Tab cycles tabs on every platform.
+/// Map a key press to a tab command: the keys Settings gives the tab
+/// actions, and Control+1 to Control+9 (Command on macOS) for a tab by its
+/// place. None while Settings waits for a key to give an action.
 #[cfg(desktop)]
 pub(crate) fn shortcut(
     key: &slint::winit_030::winit::keyboard::Key,
     modifiers: slint::winit_030::winit::keyboard::ModifiersState,
 ) -> Option<Command> {
-    use slint::winit_030::winit::keyboard::{Key, NamedKey};
-    let primary = if cfg!(target_os = "macos") {
-        modifiers.super_key()
-    } else {
-        modifiers.control_key()
-    };
-    let shift = modifiers.shift_key();
-    match key {
-        Key::Named(NamedKey::Tab) if modifiers.control_key() && !modifiers.alt_key() => {
-            Some(if shift {
-                Command::Previous
-            } else {
-                Command::Next
-            })
-        }
-        Key::Named(NamedKey::PageDown) if modifiers.control_key() && !shift => Some(Command::Next),
-        Key::Named(NamedKey::PageUp) if modifiers.control_key() && !shift => {
-            Some(Command::Previous)
-        }
-        Key::Character(text) if primary && !modifiers.alt_key() => {
-            let text = text.to_lowercase();
-            match (text.as_str(), shift) {
-                ("t", false) => Some(Command::New),
-                ("t", true) => Some(Command::Reopen),
-                ("w", false) => Some(Command::Close),
-                // Safari and Chrome on macOS also cycle with Command+Shift+[ ].
-                ("[" | "{", true) if cfg!(target_os = "macos") => Some(Command::Previous),
-                ("]" | "}", true) if cfg!(target_os = "macos") => Some(Command::Next),
-                ("9", false) => Some(Command::Last),
-                (digit, false) => digit
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|digit| (1..=8).contains(digit))
-                    .map(|digit| Command::Select(digit - 1)),
-                _ => None,
-            }
-        }
-        _ => None,
+    if crate::shortcuts::recording() {
+        return None;
+    }
+    let press = crate::shortcuts::winit_press(key, modifiers)?;
+    let action = crate::shortcuts::pressed(
+        &press,
+        &[
+            "new-tab",
+            "close-tab",
+            "reopen-tab",
+            "next-tab",
+            "previous-tab",
+        ],
+    );
+    match action {
+        Some("new-tab") => return Some(Command::New),
+        Some("close-tab") => return Some(Command::Close),
+        Some("reopen-tab") => return Some(Command::Reopen),
+        Some("next-tab") => return Some(Command::Next),
+        Some("previous-tab") => return Some(Command::Previous),
+        _ => {}
+    }
+    if !press.control || press.alt || press.shift || press.meta {
+        return None;
+    }
+    match press.text.as_str() {
+        "9" => Some(Command::Last),
+        digit => digit
+            .parse::<usize>()
+            .ok()
+            .filter(|digit| (1..=8).contains(digit))
+            .map(|digit| Command::Select(digit - 1)),
     }
 }
 
@@ -3566,9 +3561,56 @@ mod tests {
     }
 
     #[cfg(desktop)]
+    mod listed {
+        slint::slint! {
+            #[edition = "1.19"]
+            export { Shortcuts } from "../ui/shortcuts.slint";
+            export component ShortcutList inherits Window {}
+        }
+    }
+
+    /// The keys ui/shortcuts.slint lists, given to the Rust handlers as the
+    /// app gives them at startup.
+    #[cfg(desktop)]
+    fn listed_shortcuts() -> listed::ShortcutList {
+        use slint::ComponentHandle;
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, WindowAdapter};
+
+        struct Headless(std::rc::Rc<MinimalSoftwareWindow>);
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        slint::platform::set_platform(Box::new(Headless(MinimalSoftwareWindow::new(
+            RepaintBufferType::NewBuffer,
+        ))))
+        .unwrap();
+        let list = listed::ShortcutList::new().unwrap();
+        let shortcuts = list.global::<listed::Shortcuts>();
+        crate::shortcuts::use_defaults(|action| {
+            let keys = match action {
+                "new-tab" => shortcuts.get_new_tab(),
+                "close-tab" => shortcuts.get_close_tab(),
+                "reopen-tab" => shortcuts.get_reopen_tab(),
+                "next-tab" => shortcuts.get_next_tab(),
+                "previous-tab" => shortcuts.get_previous_tab(),
+                "quit" => shortcuts.get_quit(),
+                _ => slint::ModelRc::default(),
+            };
+            keys.iter().map(|shortcut| shortcut.keys).collect()
+        });
+        list
+    }
+
+    #[cfg(desktop)]
     #[test]
     fn shortcuts_follow_browser_conventions() {
         use slint::winit_030::winit::keyboard::{Key, ModifiersState, NamedKey};
+        let _list = listed_shortcuts();
         let primary = if cfg!(target_os = "macos") {
             ModifiersState::SUPER
         } else {
@@ -3596,52 +3638,33 @@ mod tests {
             Some(Command::Previous)
         );
         assert_eq!(
+            shortcut(&Key::Named(NamedKey::PageDown), ModifiersState::CONTROL),
+            Some(Command::Next)
+        );
+        assert_eq!(
             shortcut(&Key::Named(NamedKey::Tab), ModifiersState::empty()),
             None
         );
     }
 
-    #[cfg(desktop)]
-    mod listed {
-        slint::slint! {
-            #[edition = "1.19"]
-            export { Shortcuts } from "../ui/shortcuts.slint";
-            export component ShortcutList inherits Window {}
-        }
-    }
-
-    // Settings lists these keys from ui/shortcuts.slint, but Rust handles
-    // them: the tab keys here, and the quit key in src/window_chrome.rs. The
-    // two must agree.
+    // Settings lists these keys from ui/shortcuts.slint, and Rust handles
+    // them before Slint sees them: the tab keys here, and the quit key in
+    // src/window_chrome.rs. Every listed key must work.
     #[cfg(desktop)]
     #[test]
     fn listed_shortcuts_are_the_handled_ones() {
-        use listed::{ShortcutList, Shortcuts};
         use slint::ComponentHandle;
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-        use slint::platform::{Platform, WindowAdapter};
         use slint::winit_030::winit::keyboard::{Key, ModifiersState, NamedKey};
 
-        struct Headless(std::rc::Rc<MinimalSoftwareWindow>);
-        impl Platform for Headless {
-            fn create_window_adapter(
-                &self,
-            ) -> Result<std::rc::Rc<dyn WindowAdapter>, slint::PlatformError> {
-                Ok(self.0.clone())
-            }
-        }
-        slint::platform::set_platform(Box::new(Headless(MinimalSoftwareWindow::new(
-            RepaintBufferType::NewBuffer,
-        ))))
-        .unwrap();
-
+        let list = listed_shortcuts();
+        let listed = list.global::<listed::Shortcuts>();
         // Slint calls Command `Control` and Control `Meta` on macOS.
         let (control, meta) = if cfg!(target_os = "macos") {
             (ModifiersState::SUPER, ModifiersState::CONTROL)
         } else {
             (ModifiersState::CONTROL, ModifiersState::SUPER)
         };
-        let chord = |keys: slint::Keys| {
+        let chord = |keys: &slint::Keys| {
             let mut modifiers = ModifiersState::empty();
             let mut key = None;
             for part in keys.to_parts() {
@@ -3652,28 +3675,38 @@ mod tests {
                     "Alt" => modifiers |= ModifiersState::ALT,
                     "Shift?" | "Alt?" => {}
                     "\t" => key = Some(Key::Named(NamedKey::Tab)),
+                    "\u{F72C}" => key = Some(Key::Named(NamedKey::PageUp)),
+                    "\u{F72D}" => key = Some(Key::Named(NamedKey::PageDown)),
                     text => key = Some(Key::Character(text.into())),
                 }
             }
             (key.unwrap(), modifiers)
         };
-        let handled = |keys: slint::Keys| {
+        let handled = |keys: &slint::Keys| {
             let (key, modifiers) = chord(keys);
             shortcut(&key, modifiers)
         };
-        let list = ShortcutList::new().unwrap();
-        let listed = list.global::<Shortcuts>();
-        assert_eq!(handled(listed.get_new_tab()), Some(Command::New));
-        assert_eq!(handled(listed.get_close_tab()), Some(Command::Close));
-        assert_eq!(handled(listed.get_reopen_tab()), Some(Command::Reopen));
-        assert_eq!(handled(listed.get_next_tab()), Some(Command::Next));
-        assert_eq!(handled(listed.get_previous_tab()), Some(Command::Previous));
-        assert_eq!(handled(listed.get_first_tab()), Some(Command::Select(0)));
-        assert_eq!(handled(listed.get_eighth_tab()), Some(Command::Select(7)));
-        assert_eq!(handled(listed.get_last_tab()), Some(Command::Last));
+        let every = |keys: slint::ModelRc<listed::Shortcut>| -> Vec<slint::Keys> {
+            keys.iter().map(|shortcut| shortcut.keys).collect()
+        };
+        for (keys, command) in [
+            (every(listed.get_new_tab()), Command::New),
+            (every(listed.get_close_tab()), Command::Close),
+            (every(listed.get_reopen_tab()), Command::Reopen),
+            (every(listed.get_next_tab()), Command::Next),
+            (every(listed.get_previous_tab()), Command::Previous),
+        ] {
+            assert!(!keys.is_empty());
+            for key in &keys {
+                assert_eq!(handled(key), Some(command), "{key:?}");
+            }
+        }
+        assert_eq!(handled(&listed.get_first_tab()), Some(Command::Select(0)));
+        assert_eq!(handled(&listed.get_eighth_tab()), Some(Command::Select(7)));
+        assert_eq!(handled(&listed.get_last_tab()), Some(Command::Last));
         #[cfg(linux_desktop)]
-        {
-            let (key, modifiers) = chord(listed.get_quit());
+        for key in every(listed.get_quit()) {
+            let (key, modifiers) = chord(&key);
             assert!(crate::window_chrome::is_quit(&key, modifiers));
         }
     }
