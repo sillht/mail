@@ -1996,6 +1996,11 @@ async fn search_contacts(
     })
 }
 
+/// Maximum offset from UTC in either direction (UTC-12 to UTC+14). Padding
+/// the core query ensures SQL and RRULE windows include all-day events stored
+/// as UTC midnights regardless of the user's local time zone.
+const ALL_DAY_WINDOW_PAD_MS: i64 = 14 * 60 * 60 * 1000;
+
 async fn list_events(
     core: &Core,
     scope: &Scope,
@@ -2017,12 +2022,16 @@ async fn list_events(
     }
     let limit = usize::try_from(arguments.limit(50)?).unwrap_or(50);
     let mut events = core
-        .list_events(start, end)
+        .list_events(
+            start.saturating_sub(ALL_DAY_WINDOW_PAD_MS),
+            end.saturating_add(ALL_DAY_WINDOW_PAD_MS),
+        )
         .await?
         .into_iter()
         .filter(|event| scope.shows_events_of(event.account_id))
+        .filter(|event| event_in_window(event, start, end, &chrono::Local))
         .collect::<Vec<_>>();
-    events.sort_by_key(|event| (event.starts_at, event.id));
+    events.sort_by_key(|event| (event_sort_start(event, &chrono::Local), event.id));
     let more = events.len().saturating_sub(limit);
     events.truncate(limit);
     // The name of each calendar, and whether it is read-only.
@@ -2060,13 +2069,7 @@ async fn list_events(
                 event.id,
                 clean_untrusted(event.summary.as_deref().unwrap_or(no_title))
             )];
-            lines.push(match (event.all_day, event.ends_at) {
-                (true, _) => format!("When: {}, all day", date(event.starts_at)),
-                (false, Some(ends_at)) => {
-                    format!("When: {} to {}", date(event.starts_at), date(ends_at))
-                }
-                (false, None) => format!("When: {}", date(event.starts_at)),
-            });
+            lines.push(event_when(event, &chrono::Local));
             if let Some((name, read_only)) = calendar_of(event) {
                 let read_only = if *read_only { ", read-only" } else { "" };
                 lines.push(format!("Calendar: {name}{read_only}"));
@@ -2126,9 +2129,108 @@ async fn list_events(
     })
 }
 
+/// Inclusive UTC date span `(first_day, last_day)` of an all-day event.
+/// Storage uses RFC 5545 exclusive end midnights; subtracting 1 ms converts
+/// midnight ends cleanly and keeps non-midnight ends on their own date.
+fn all_day_days(event: &CalendarEvent) -> Option<(chrono::NaiveDate, chrono::NaiveDate)> {
+    let first = chrono::DateTime::from_timestamp_millis(event.starts_at)?.date_naive();
+    let last = event
+        .ends_at
+        .filter(|end| *end > event.starts_at)
+        .and_then(|end| chrono::DateTime::from_timestamp_millis(end.saturating_sub(1)))
+        .map(|end| end.date_naive().max(first))
+        .unwrap_or(first);
+    Some((first, last))
+}
+
+fn event_bounds<Z: chrono::TimeZone>(event: &CalendarEvent, zone: &Z) -> (String, Option<String>)
+where
+    Z::Offset: std::fmt::Display,
+{
+    if event.all_day
+        && let Some((first, last)) = all_day_days(event)
+    {
+        return (
+            first.format("%Y-%m-%d").to_string(),
+            Some(last.format("%Y-%m-%d").to_string()),
+        );
+    }
+    (
+        date_in(event.starts_at, zone),
+        event.ends_at.map(|end| date_in(end, zone)),
+    )
+}
+
+fn event_when<Z: chrono::TimeZone>(event: &CalendarEvent, zone: &Z) -> String
+where
+    Z::Offset: std::fmt::Display,
+{
+    let (start, end) = event_bounds(event, zone);
+    if event.all_day {
+        return match end {
+            Some(end) if end != start => format!("When: {start} to {end}, all day"),
+            _ => format!("When: {start}, all day"),
+        };
+    }
+    match end {
+        Some(end) => format!("When: {start} to {end}"),
+        None => format!("When: {start}"),
+    }
+}
+
+fn event_sort_start(event: &CalendarEvent, zone: &impl chrono::TimeZone) -> i64 {
+    if event.all_day
+        && let Some((first, _)) = all_day_days(event)
+        && let Some(midnight) = first.and_hms_opt(0, 0, 0)
+        && let Some(local) = chrono::TimeZone::from_local_datetime(zone, &midnight).earliest()
+    {
+        return local.timestamp_millis();
+    }
+    event.starts_at
+}
+
+fn event_in_window(
+    event: &CalendarEvent,
+    start: i64,
+    end: i64,
+    zone: &impl chrono::TimeZone,
+) -> bool {
+    if !event.all_day {
+        // Match `IN_RANGE_SQL` so padding the core query never adds timed events.
+        return event.starts_at < end && event.ends_at.unwrap_or(event.starts_at) >= start;
+    }
+    let Some((event_first, event_last)) = all_day_days(event) else {
+        return false;
+    };
+    let Some(query_first) =
+        chrono::DateTime::from_timestamp_millis(start).map(|t| t.with_timezone(zone).date_naive())
+    else {
+        return false;
+    };
+    let Some(query_last) = chrono::DateTime::from_timestamp_millis(end.saturating_sub(1))
+        .map(|t| t.with_timezone(zone).date_naive())
+    else {
+        return false;
+    };
+    event_first <= query_last && event_last >= query_first
+}
+
 /// The event as agents get it, with its `calendar` by name and whether that is
 /// read-only.
 fn event_json(event: &CalendarEvent, calendar: Option<&(String, bool)>, scope: &Scope) -> Value {
+    event_json_in(event, calendar, scope, &chrono::Local)
+}
+
+fn event_json_in<Z: chrono::TimeZone>(
+    event: &CalendarEvent,
+    calendar: Option<&(String, bool)>,
+    scope: &Scope,
+    zone: &Z,
+) -> Value
+where
+    Z::Offset: std::fmt::Display,
+{
+    let (start, end) = event_bounds(event, zone);
     json!({
         "id": event.id,
         "account_id": (event.account_id != 0).then_some(event.account_id),
@@ -2139,8 +2241,8 @@ fn event_json(event: &CalendarEvent, calendar: Option<&(String, bool)>, scope: &
         "read_only": calendar.is_some_and(|(_, read_only)| *read_only),
         "title": event.summary.as_deref().map(clean_untrusted),
         "private": event.private,
-        "start": date(event.starts_at),
-        "end": event.ends_at.map(date),
+        "start": start,
+        "end": end,
         "all_day": event.all_day,
         "location": event.location.as_deref().map(clean_untrusted),
         "organizer": event.organizer.as_deref().map(clean_untrusted),
@@ -2228,9 +2330,16 @@ fn address_json(address: &Address) -> Value {
 
 /// A time in the user's time zone, as RFC 3339.
 fn date(milliseconds: i64) -> String {
+    date_in(milliseconds, &chrono::Local)
+}
+
+fn date_in<Z: chrono::TimeZone>(milliseconds: i64, zone: &Z) -> String
+where
+    Z::Offset: std::fmt::Display,
+{
     chrono::DateTime::from_timestamp_millis(milliseconds)
         .map(|time| {
-            time.with_timezone(&chrono::Local)
+            time.with_timezone(zone)
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
         })
         .unwrap_or_default()
@@ -2979,5 +3088,196 @@ mod tests {
         );
         assert!(parse_time("2026-11-20").is_ok());
         assert!(parse_time("next tuesday").is_err());
+    }
+
+    fn calendar_event(starts_at: i64, ends_at: Option<i64>, all_day: bool) -> CalendarEvent {
+        CalendarEvent {
+            id: 1,
+            account_id: 0,
+            message_id: None,
+            summary: Some("Offsite".into()),
+            location: None,
+            organizer: None,
+            description: None,
+            attendees: Vec::new(),
+            join_url: None,
+            url: None,
+            rsvp_status: None,
+            is_local: true,
+            editable: true,
+            calendar_id: None,
+            rrule: None,
+            starts_at,
+            ends_at,
+            all_day,
+            status: None,
+            method: None,
+            invited: false,
+            answerable: false,
+            removable: false,
+            private: false,
+            owner: None,
+            recurrence_id: None,
+        }
+    }
+
+    fn ts(rfc3339: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn all_day_events_are_shown_as_inclusive_dates_in_every_time_zone() {
+        let scope = Scope {
+            every_account: true,
+            accounts: Vec::new(),
+            folders: Vec::new(),
+            own_folders: HashSet::new(),
+        };
+        let multi = calendar_event(
+            ts("2026-12-28T00:00:00Z"),
+            Some(ts("2026-12-31T00:00:00Z")),
+            true,
+        );
+        let single_exclusive = calendar_event(
+            ts("2026-12-28T00:00:00Z"),
+            Some(ts("2026-12-29T00:00:00Z")),
+            true,
+        );
+        let single_open = calendar_event(ts("2026-12-28T00:00:00Z"), None, true);
+        let dirty_end = calendar_event(
+            ts("2026-12-28T00:00:00Z"),
+            Some(ts("2026-12-30T18:00:00Z")),
+            true,
+        );
+        let inverted_end = calendar_event(
+            ts("2026-12-28T00:00:00Z"),
+            Some(ts("2026-12-27T00:00:00Z")),
+            true,
+        );
+        let zones = [
+            chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
+            chrono::FixedOffset::east_opt(0).unwrap(),
+            chrono::FixedOffset::east_opt(8 * 3600).unwrap(),
+        ];
+        for zone in zones {
+            assert_eq!(
+                event_when(&multi, &zone),
+                "When: 2026-12-28 to 2026-12-30, all day"
+            );
+            let told = event_json_in(&multi, None, &scope, &zone);
+            assert_eq!(told["start"], json!("2026-12-28"));
+            assert_eq!(told["end"], json!("2026-12-30"));
+
+            for single in [&single_exclusive, &single_open, &inverted_end] {
+                assert_eq!(event_when(single, &zone), "When: 2026-12-28, all day");
+                let told = event_json_in(single, None, &scope, &zone);
+                assert_eq!(told["start"], json!("2026-12-28"));
+                assert_eq!(told["end"], json!("2026-12-28"));
+            }
+
+            assert_eq!(
+                event_when(&dirty_end, &zone),
+                "When: 2026-12-28 to 2026-12-30, all day"
+            );
+        }
+    }
+
+    #[test]
+    fn all_day_events_are_filtered_by_local_calendar_days() {
+        let dec_28_to_30 = calendar_event(
+            ts("2026-12-28T00:00:00Z"),
+            Some(ts("2026-12-31T00:00:00Z")),
+            true,
+        );
+        let dec_27_only = calendar_event(
+            ts("2026-12-27T00:00:00Z"),
+            Some(ts("2026-12-28T00:00:00Z")),
+            true,
+        );
+        let new_york = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let ny_27_start = ts("2026-12-27T00:00:00-05:00");
+        let ny_28_start = ts("2026-12-28T00:00:00-05:00");
+        let ny_30_start = ts("2026-12-30T00:00:00-05:00");
+        let ny_31_start = ts("2026-12-31T00:00:00-05:00");
+        let jan_01_start = ts("2027-01-01T00:00:00-05:00");
+
+        assert!(!event_in_window(
+            &dec_28_to_30,
+            ny_27_start,
+            ny_28_start,
+            &new_york
+        ));
+        assert!(event_in_window(
+            &dec_28_to_30,
+            ny_30_start,
+            ny_31_start,
+            &new_york
+        ));
+        assert!(!event_in_window(
+            &dec_28_to_30,
+            ny_31_start,
+            jan_01_start,
+            &new_york
+        ));
+
+        let shanghai = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let cn_27_start = ts("2026-12-27T00:00:00+08:00");
+        let cn_28_start = ts("2026-12-28T00:00:00+08:00");
+        let cn_29_start = ts("2026-12-29T00:00:00+08:00");
+
+        assert!(event_in_window(
+            &dec_27_only,
+            cn_27_start,
+            cn_28_start,
+            &shanghai
+        ));
+        assert!(!event_in_window(
+            &dec_27_only,
+            cn_28_start,
+            cn_29_start,
+            &shanghai
+        ));
+        assert!(event_in_window(
+            &dec_28_to_30,
+            cn_28_start,
+            cn_29_start,
+            &shanghai
+        ));
+    }
+
+    #[test]
+    fn timed_events_keep_exact_timestamp_window_after_padding() {
+        let new_york = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let start = ts("2026-12-28T00:00:00-05:00");
+        let end = ts("2026-12-29T00:00:00-05:00");
+        let earlier = calendar_event(
+            ts("2026-12-27T20:00:00-05:00"),
+            Some(ts("2026-12-27T21:00:00-05:00")),
+            false,
+        );
+        let later = calendar_event(
+            ts("2026-12-29T00:00:00-05:00"),
+            Some(ts("2026-12-29T01:00:00-05:00")),
+            false,
+        );
+        let overlapping = calendar_event(
+            ts("2026-12-27T23:30:00-05:00"),
+            Some(ts("2026-12-28T00:30:00-05:00")),
+            false,
+        );
+        assert!(!event_in_window(&earlier, start, end, &new_york));
+        assert!(!event_in_window(&later, start, end, &new_york));
+        assert!(event_in_window(&overlapping, start, end, &new_york));
+
+        let next_all_day = calendar_event(
+            ts("2026-12-28T00:00:00Z"),
+            Some(ts("2026-12-29T00:00:00Z")),
+            true,
+        );
+        assert!(
+            event_sort_start(&earlier, &new_york) < event_sort_start(&next_all_day, &new_york)
+        );
     }
 }
