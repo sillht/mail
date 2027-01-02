@@ -27,7 +27,9 @@ pub use embedded::{
     EmbeddedHeaders, EmbeddedMessage, is_message_type, message_file_name, message_file_stem,
 };
 pub(crate) use embedded::{message_text, planned_messages, with_messages};
-pub(crate) use html_text::{description_is_html, html_description, html_to_text};
+pub(crate) use html_text::{
+    description_is_html, has_visual_content, html_description, html_to_text,
+};
 pub use text_encoding::TextEncoding;
 use text_encoding::{ReadPart, Reading};
 pub(crate) use text_encoding::{country_of, encoding_of, may_be_misread};
@@ -6321,12 +6323,26 @@ fn strip_label(text: &str) -> Option<&str> {
     (end > 0 && !rest.starts_with("//")).then_some(rest)
 }
 
-/// The HTML a message has of its own: not empty, and not its text in a `<pre>`,
-/// which is how the Gmail sync stores a message that has only text, so that it
-/// shows as plain-text mail from other accounts does.
+/// The HTML a message has of its own: not empty, not its text in a `<pre>`
+/// (which is how the Gmail sync stores a message that has only text), and
+/// containing visible text or media so an empty HTML part falls back to
+/// plain text.
 pub fn own_html<'a>(html: Option<&'a str>, text: Option<&str>) -> Option<&'a str> {
     html.filter(|value| !value.trim().is_empty())
         .filter(|value| !text.is_some_and(|text| is_text_in_pre(value, text)))
+        .filter(|value| has_visible_content(value))
+}
+
+/// Whether `html` shows anything to a reader: visible text, or an image,
+/// graphic, media element, or CSS image URL outside HTML comments.
+fn has_visible_content(html: &str) -> bool {
+    has_visible_text(html) || has_visual_content(html)
+}
+
+fn has_visible_text(html: &str) -> bool {
+    let invisible =
+        |c| crate::mailto::is_invisible_format(c) || crate::shapes_words(c) || crate::is_blank(c);
+    html_to_text(html).chars().any(|c| !invisible(c))
 }
 
 /// Whether `html` is `text` in a bare `<pre>`, escaped as the Gmail sync
@@ -6790,6 +6806,54 @@ mod tests {
         let kept = without_parsed_text(parsed.html.clone(), parsed.text.as_deref());
         assert!(kept.is_some());
         assert_eq!(kept, parsed.html);
+    }
+
+    #[test]
+    fn empty_html_parts_are_not_own_html() {
+        for empty in [
+            "",
+            "   \n\t  ",
+            "<html><body></body></html>",
+            "<head><style>body{color:red}</style></head>\
+             <body><!-- comment --><p><br>&nbsp;&#8203;</p></body>",
+            "<html><body><!-- <img src=\"cid:a\"> --></body></html>",
+            "<html><body><script>const x = '<img src=\"https://a.example/x.png\">';\
+             </script></body></html>",
+            "<html><body><div style=\"background-image:url()\"></div></body></html>",
+            "<html><body><template><img src=\"https://a.example/t.png\"></template>\
+             </body></html>",
+        ] {
+            assert_eq!(own_html(Some(empty), Some("Plain words")), None, "{empty}");
+        }
+        assert_eq!(own_html(Some("<html><body></body></html>"), None), None);
+        assert_eq!(
+            own_html(Some("<html><body></body></html>"), Some("  ")),
+            None
+        );
+    }
+
+    #[test]
+    fn html_with_only_images_or_media_stays_own_html() {
+        for visual in [
+            "<img src=\"cid:logo\">",
+            "<IMG src=\"https://a.example/pic.png\">",
+            "<svg width=\"10\" height=\"10\"></svg>",
+            "<picture></picture>",
+            "<canvas></canvas>",
+            "<video></video>",
+            "<object data=\"https://a.example/item.bin\"></object>",
+            "<table background=\"cid:bg\"><tr><td></td></tr></table>",
+            "<div style=\"background-image: url(https://a.example/bg.png)\"></div>",
+            "<style>body::before { content: url(\"cid:dot\"); }</style><body></body>",
+            "<head><style>body { background-image: URL('https://a.example/b.png'); }\
+             </style></head><body></body>",
+        ] {
+            assert_eq!(
+                own_html(Some(visual), Some("Fallback")),
+                Some(visual),
+                "{visual}"
+            );
+        }
     }
 
     #[test]

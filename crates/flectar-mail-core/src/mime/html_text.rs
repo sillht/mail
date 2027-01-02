@@ -23,6 +23,123 @@ pub(crate) fn html_to_text(html: &str) -> String {
     render(html, false)
 }
 
+/// Whether `html` holds any visible non-text content: an image, graphic or
+/// media element, a `background` attribute, or a CSS `url(...)` in a style
+/// attribute or `<style>` sheet outside HTML comments and `<template>`s.
+pub(crate) fn has_visual_content(html: &str) -> bool {
+    struct Visual {
+        found: Cell<bool>,
+        in_style: Cell<bool>,
+        style: RefCell<String>,
+        template_depth: Cell<usize>,
+    }
+
+    impl Visual {
+        fn check_style(&self) {
+            let mut style = self.style.borrow_mut();
+            if self.template_depth.get() == 0 && has_css_url(&style) {
+                self.found.set(true);
+            }
+            style.clear();
+        }
+    }
+
+    impl TokenSink for Visual {
+        type Handle = ();
+
+        fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+            if self.found.get() {
+                return TokenSinkResult::Continue;
+            }
+            match token {
+                Token::TagToken(tag) if tag.kind == TagKind::StartTag => {
+                    let name = &tag.name;
+                    if *name == local_name!("script") {
+                        return TokenSinkResult::RawData(RawKind::ScriptData);
+                    }
+                    if matches!(*name, local_name!("title") | local_name!("textarea")) {
+                        return TokenSinkResult::RawData(RawKind::Rcdata);
+                    }
+                    if *name == local_name!("style") {
+                        self.in_style.set(true);
+                        self.style.borrow_mut().clear();
+                        return TokenSinkResult::RawData(RawKind::Rawtext);
+                    }
+                    if *name == local_name!("template") {
+                        self.template_depth.set(self.template_depth.get() + 1);
+                        return TokenSinkResult::Continue;
+                    }
+                    if self.template_depth.get() == 0
+                        && (is_visual_element(name) || has_visual_attr(&tag))
+                    {
+                        self.found.set(true);
+                    }
+                }
+                Token::TagToken(tag) => {
+                    let name = &tag.name;
+                    if *name == local_name!("style") && self.in_style.replace(false) {
+                        self.check_style();
+                    } else if *name == local_name!("template") {
+                        self.template_depth
+                            .set(self.template_depth.get().saturating_sub(1));
+                    }
+                }
+                Token::CharacterTokens(chars)
+                    if self.in_style.get() && self.template_depth.get() == 0 =>
+                {
+                    self.style.borrow_mut().push_str(&chars);
+                }
+                _ => {}
+            }
+            TokenSinkResult::Continue
+        }
+    }
+
+    let tokenizer = Tokenizer::new(
+        Visual {
+            found: Cell::new(false),
+            in_style: Cell::new(false),
+            style: RefCell::new(String::new()),
+            template_depth: Cell::new(0),
+        },
+        Default::default(),
+    );
+    let input = BufferQueue::default();
+    input.push_back(html.into());
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    if !tokenizer.sink.found.get() && tokenizer.sink.in_style.get() {
+        tokenizer.sink.check_style();
+    }
+    tokenizer.sink.found.get()
+}
+
+fn is_visual_element(name: &LocalName) -> bool {
+    matches!(
+        *name,
+        local_name!("img")
+            | local_name!("svg")
+            | local_name!("picture")
+            | local_name!("canvas")
+            | local_name!("video")
+            | local_name!("object")
+    )
+}
+
+fn has_visual_attr(tag: &Tag) -> bool {
+    tag.attrs.iter().any(|attr| {
+        (attr.name.local == local_name!("background") && !attr.value.trim().is_empty())
+            || (attr.name.local == local_name!("style") && has_css_url(&attr.value))
+    })
+}
+
+fn has_css_url(css: &str) -> bool {
+    static CSS_URL: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)\burl\(\s*(?:"[^"\s]|'[^'\s]|[^)"'\s])"#).unwrap()
+    });
+    CSS_URL.is_match(css)
+}
+
 /// Calendar DESCRIPTION keeps the information in lists and named links too.
 pub(crate) fn html_description(html: &str) -> String {
     render(html, true)

@@ -7959,6 +7959,76 @@ mod tests {
     }
 
     #[test]
+    fn empty_html_part_falls_back_to_plain_text() {
+        let plain = readable_message_html(None, Some("Plain words"), "preview");
+        let empty = "<html><body></body></html>";
+        assert_eq!(readable_message_html(Some(empty), Some("Plain words"), "preview"), plain);
+
+        let snippet = readable_message_html(Some(empty), None, "Fallback preview");
+        assert!(snippet.contains("Fallback preview"));
+        let blank_text = readable_message_html(Some(empty), Some("  \n"), "Fallback preview");
+        assert!(blank_text.contains("Fallback preview"));
+
+        let row = super::fixtures()
+            .into_iter()
+            .map(super::MailMessage::from_fixture)
+            .next()
+            .unwrap();
+        let make_detail = |html_body: &str, text_body: Option<&str>| MessageDetail {
+            id: 6,
+            thread_id: 10,
+            account_id: 1,
+            from: Address {
+                name: Some("Sender".into()),
+                email: "sender@example.com".into(),
+            },
+            to: Vec::new(),
+            cc: Vec::new(),
+            reply_to: Vec::new(),
+            subject: "Notice".into(),
+            date: 1_700_000_000_000,
+            is_read: true,
+            is_starred: false,
+            is_draft: false,
+            is_outgoing: false,
+            snippet: "Plain words".into(),
+            body_state: "cached".into(),
+            body_failure: None,
+            text_body: text_body.map(str::to_owned),
+            html_body: Some(html_body.to_owned()),
+            automation_note: None,
+            attachments: Vec::new(),
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+            list_post: None,
+            via: None,
+            sender_verification: SenderVerification::Domain,
+            send_state: None,
+            send_error: None,
+            in_spam: false,
+            in_drafts: false,
+            in_shared_mailbox: false,
+            sender_blocked: false,
+            receipt_request: None,
+            returned_receipts: Vec::new(),
+            refused_recipients: Vec::new(),
+            shows_messages_inside: false,
+            text_repair: Default::default(),
+        };
+
+        let projected =
+            detail_to_message(&row, &make_detail(empty, Some("Plain words")), &[], true);
+        assert!(!projected.html_part);
+        assert_eq!(projected.html.as_deref(), Some(plain.as_str()));
+
+        let image = "<img src=\"cid:logo\">";
+        let with_image =
+            detail_to_message(&row, &make_detail(image, Some("Plain words")), &[], true);
+        assert!(with_image.html_part);
+        assert_eq!(with_image.html.as_deref(), Some(image));
+    }
+
+    #[test]
     fn plain_text_body_preserves_reply_lines_and_quote_depth() {
         // Each quote level shows as a bar instead of its marks (#544). A
         // reply quotes the text as it was written, marks and all.

@@ -83,6 +83,7 @@ pub(super) fn prepare_message_compose(
     } else {
         rendered_plain_text
     };
+    let html_body = crate::mail::own_html(source.html_body.as_deref(), Some(&source.text_body));
     let sender = format_address(&source.from);
     let sent_at = chrono::Local
         .timestamp_millis_opt(source.date)
@@ -109,13 +110,13 @@ pub(super) fn prepare_message_compose(
             bcc: String::new(),
             subject: source.subject.clone(),
             body: original_body.trim_end().to_owned(),
-            saved: source.html_body.clone().map(|html| SavedBody {
-                html,
+            saved: html_body.map(|html| SavedBody {
+                html: html.to_owned(),
                 text: source.text_body.clone(),
             }),
             quote: None,
             intent: ComposeIntent::default(),
-            plain_original: source.html_body.is_none(),
+            plain_original: html_body.is_none(),
         });
     }
 
@@ -133,7 +134,7 @@ pub(super) fn prepare_message_compose(
             Some(UiMessage::detail("To: {}", join_addresses(&source.to))),
         ];
         header.extend(lines.into_iter().flatten().map(&translate));
-        let quote = ComposeQuote::forward(&header, original_body, source.html_body.as_deref());
+        let quote = ComposeQuote::forward(&header, original_body, html_body);
         // Like a reply, forward from the address the message reached.
         let sender_email = reply_sender(
             &source.sender_identities,
@@ -156,7 +157,7 @@ pub(super) fn prepare_message_compose(
                 in_reply_to_header: None,
                 draft_id: None,
             },
-            plain_original: source.html_body.is_none(),
+            plain_original: html_body.is_none(),
         });
     }
 
@@ -173,7 +174,7 @@ pub(super) fn prepare_message_compose(
     let quote = ComposeQuote::reply(
         &attribution,
         crate::compose_quote::without_signature(original_body),
-        source.html_body.as_deref(),
+        html_body,
     );
 
     Ok(PreparedMessageCompose {
@@ -192,7 +193,7 @@ pub(super) fn prepare_message_compose(
             in_reply_to_header: None,
             draft_id: None,
         },
-        plain_original: source.html_body.is_none(),
+        plain_original: html_body.is_none(),
     })
 }
 
@@ -1145,6 +1146,19 @@ mod tests {
                 .html
                 .contains("<p>First <b>line</b></p></blockquote>")
         );
+
+        // An empty HTML part falls back to the plain text.
+        let mut empty_html = source();
+        empty_html.html_body = Some("<html><body></body></html>".to_owned());
+        let reply = prepare_message_compose(&empty_html, "reply", "", english).unwrap();
+        assert!(reply.plain_original);
+        assert!(reply.quote.unwrap().plain.contains("> First line\n> Second line"));
+        let forward = prepare_message_compose(&empty_html, "forward", "", english).unwrap();
+        assert!(forward.plain_original);
+        assert!(forward.quote.unwrap().plain.contains("First line\nSecond line"));
+        let edited = prepare_message_compose(&empty_html, "edit_as_new", "", english).unwrap();
+        assert!(edited.plain_original);
+        assert!(edited.saved.is_none());
     }
 
     #[test]
